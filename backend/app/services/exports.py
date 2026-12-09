@@ -318,6 +318,7 @@ async def _render_xmltv(
     )
     # Films carry their TMDB poster as <icon> when the cache has one: the
     # source's own icon is often a frame grab. One lookup for the window.
+    # A yearless film keeps the source's icon when it has one (see below).
     films = await session.execute(
         select(Programme.title, Programme.year)
         .where(*in_window, Programme.is_movie.is_(True))
@@ -332,7 +333,14 @@ async def _render_xmltv(
         s_utc, e_utc = p.start_utc + shift, p.stop_utc + shift
         if e_utc <= start or s_utc >= end:
             continue
-        poster = posters.get(cache_key(p.title, p.year)) if p.is_movie else None
+        poster = None
+        if p.is_movie:
+            key = cache_key(p.title, p.year)
+            # Without a year the TMDB match is a guess (the most popular
+            # film of that title: the 1996 Nutty Professor for the 1963
+            # one), so it never replaces the source's own picture.
+            if key[1] or not p.icon_url:
+                poster = posters.get(key)
         for chunk in _programme_xml(
             p, p.channel_id, s_utc.astimezone(tz), e_utc.astimezone(tz), icon_url=poster
         ):
