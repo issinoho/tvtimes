@@ -151,8 +151,11 @@ async def test_foreign_channels_and_daft_durations_are_skipped_not_fatal(
 
 async def test_pruning_drops_only_old_intervals(db_schema: None) -> None:
     ids = await _seed()
-    old = datetime.now(UTC) - timedelta(days=200)
-    await _report(ids, _watch(ids, old, 60), _watch(ids, PROG_START + SHIFT, 60))
+    now = datetime.now(UTC)
+    # Both relative to now: PROG_START is a fixed date, so it falls out of
+    # the 90-day window itself as the calendar moves on.
+    old, recent = now - timedelta(days=200), now - timedelta(days=1)
+    await _report(ids, _watch(ids, old, 60), _watch(ids, recent, 60))
     async with get_sessionmaker()() as session:
         dropped = await svc.prune_watch_events(session, ids["tenant"])
         await session.commit()

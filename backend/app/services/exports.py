@@ -44,6 +44,7 @@ from app.services.epg import (
     resolve_display_tz,
 )
 from app.services.sources import decrypt_config
+from app.services.tmdb import cache_key, film_posters
 from app.services.watchlist import normalize_title
 
 _log = get_logger("services.exports")
@@ -226,8 +227,14 @@ def _xmltv_time(dt: datetime) -> str:
 
 
 def _programme_xml(
-    p: Programme, channel_id: uuid.UUID, start: datetime, stop: datetime
+    p: Programme,
+    channel_id: uuid.UUID,
+    start: datetime,
+    stop: datetime,
+    *,
+    icon_url: str | None = None,
 ) -> Iterator[str]:
+    """``icon_url`` replaces the source's own ``<icon>`` (a film's TMDB poster)."""
     # Element order follows the XMLTV DTD.
     yield (
         f'  <programme start="{_xmltv_time(start)}" stop="{_xmltv_time(stop)}" '
@@ -248,8 +255,9 @@ def _programme_xml(
         yield f"    <category>{escape(cat)}</category>\n"
     if p.episode_num:
         yield f'    <episode-num system="onscreen">{escape(p.episode_num)}</episode-num>\n'
-    if p.icon_url:
-        yield f"    <icon src={quoteattr(p.icon_url)} />\n"
+    icon = icon_url or p.icon_url
+    if icon:
+        yield f"    <icon src={quoteattr(icon)} />\n"
     yield "  </programme>\n"
 
 
@@ -303,21 +311,31 @@ async def _render_xmltv(
     # Widen by the max clock-shift; each row is re-tested against [start, end)
     # with its channel's shift applied, so a shifted feed's exported guide
     # matches what the grid draws (see CLAUDE.md: export and grid must agree).
+    in_window = (
+        Programme.channel_id.in_(ids),
+        Programme.stop_utc > start - MAX_CLOCK_SHIFT,
+        Programme.start_utc < end + MAX_CLOCK_SHIFT,
+    )
+    # Films carry their TMDB poster as <icon> when the cache has one: the
+    # source's own icon is often a frame grab. One lookup for the window.
+    films = await session.execute(
+        select(Programme.title, Programme.year)
+        .where(*in_window, Programme.is_movie.is_(True))
+        .distinct()
+    )
+    posters = await film_posters(session, [(t, y) for t, y in films])
     result = await session.stream_scalars(
-        select(Programme)
-        .where(
-            Programme.channel_id.in_(ids),
-            Programme.stop_utc > start - MAX_CLOCK_SHIFT,
-            Programme.start_utc < end + MAX_CLOCK_SHIFT,
-        )
-        .order_by(Programme.channel_id, Programme.start_utc)
+        select(Programme).where(*in_window).order_by(Programme.channel_id, Programme.start_utc)
     )
     async for p in result:
         tz, shift = meta[p.channel_id]
         s_utc, e_utc = p.start_utc + shift, p.stop_utc + shift
         if e_utc <= start or s_utc >= end:
             continue
-        for chunk in _programme_xml(p, p.channel_id, s_utc.astimezone(tz), e_utc.astimezone(tz)):
+        poster = posters.get(cache_key(p.title, p.year)) if p.is_movie else None
+        for chunk in _programme_xml(
+            p, p.channel_id, s_utc.astimezone(tz), e_utc.astimezone(tz), icon_url=poster
+        ):
             yield chunk
 
     yield "</tv>\n"
