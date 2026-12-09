@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 # xtream stream URLs are /<type>/<username>/<password>/<id>.<ext> — mask both
 # the username and the password segments.
@@ -50,19 +50,33 @@ def redact_mac(mac: str) -> str:
     return ":".join(parts[:2] + ["**"] * (len(parts) - 2))
 
 
+def _netloc(p: SplitResult) -> str:
+    """Host and port of a URL with any userinfo dropped. The port has to stay: on
+    a LAN box several feeds share one address and differ only by port, so a
+    summary without it names the wrong service (or one that isn't there)."""
+    host = p.hostname or ""
+    if ":" in host:  # urlsplit strips an IPv6 literal's brackets; put them back
+        host = f"[{host}]"
+    try:
+        port = p.port
+    except ValueError:  # a malformed port: show the host alone rather than 500
+        port = None
+    return f"{host}:{port}" if port is not None else host
+
+
 def source_config_summary(kind: str, config: dict[str, object]) -> str:
     """A short, credential-free description of a source's config for the API."""
     if kind == "m3u":
         url = str(config.get("url", ""))
         p = urlsplit(url)
-        return f"{p.scheme}://{p.hostname}{p.path}" if p.hostname else redact_resource_url(url)
+        return f"{p.scheme}://{_netloc(p)}{p.path}" if p.hostname else redact_resource_url(url)
     if kind == "xtream":
         p = urlsplit(str(config.get("server_url", "")))
         user = str(config.get("username", ""))
-        return f"{user[:2]}***@{p.hostname}{':' + str(p.port) if p.port else ''}"
+        return f"{user[:2]}***@{_netloc(p)}"
     if kind == "stalker":
         p = urlsplit(str(config.get("portal_url", "")))
-        return f"{p.hostname}{p.path} · {redact_mac(str(config.get('mac', '')))}"
+        return f"{_netloc(p)}{p.path} · {redact_mac(str(config.get('mac', '')))}"
     if kind == "hdhomerun":
         url = str(config.get("device_url", "")).strip()
         return url or "auto-discover on LAN"
