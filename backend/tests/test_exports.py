@@ -230,7 +230,9 @@ async def test_render_xmltv_gives_films_their_tmdb_poster(db_schema: None) -> No
         epg_id = await session.scalar(select(EpgSource.id))
         assert epg_id is not None
 
-        def prog(title: str, hour: int, *, movie: bool, year: str | None = None) -> Programme:
+        def prog(
+            title: str, hour: int, *, movie: bool, year: str | None = None, icon: str | None = grab
+        ) -> Programme:
             return Programme(
                 tenant_id=ids["tenant"],
                 channel_id=ids["ch_m3u"],
@@ -240,7 +242,7 @@ async def test_render_xmltv_gives_films_their_tmdb_poster(db_schema: None) -> No
                 title=title,
                 year=year,
                 is_movie=movie,
-                icon_url=grab,
+                icon_url=icon,
             )
 
         session.add_all(
@@ -249,9 +251,17 @@ async def test_render_xmltv_gives_films_their_tmdb_poster(db_schema: None) -> No
                 prog("Obscure Film", 2, movie=True),  # never matched
                 prog("Missed Film", 3, movie=True),  # matched nothing on TMDB
                 prog("The Thing", 4, movie=False, year="1982"),  # not a film here
+                # No year: the match is a guess, so the source's icon stays...
+                prog("The Nutty Professor", 5, movie=True),
+                # ...unless the source has none.
+                prog("The Nutty Professor", 6, movie=True, icon=None),
             ]
         )
-        for title, year, negative in (("The Thing", "1982", False), ("Missed Film", None, True)):
+        for title, year, negative in (
+            ("The Thing", "1982", False),
+            ("Missed Film", None, True),
+            ("The Nutty Professor", None, False),
+        ):
             key, year_key = tmdb_cache_key(title, year)
             session.add(
                 TmdbEnrichment(
@@ -280,6 +290,8 @@ async def test_render_xmltv_gives_films_their_tmdb_poster(db_schema: None) -> No
         ("Obscure Film", grab),
         ("Missed Film", grab),
         ("The Thing", grab),
+        ("The Nutty Professor", grab),
+        ("The Nutty Professor", poster),
     ]
 
 
