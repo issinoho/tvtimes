@@ -44,7 +44,7 @@ from app.services.epg import (
     resolve_display_tz,
 )
 from app.services.sources import decrypt_config
-from app.services.tmdb import cache_key, film_posters
+from app.services.tmdb import cache_key, film_art, film_hint, programme_key
 from app.services.watchlist import normalize_title
 
 _log = get_logger("services.exports")
@@ -233,8 +233,10 @@ def _programme_xml(
     stop: datetime,
     *,
     icon_url: str | None = None,
+    year: str | None = None,
 ) -> Iterator[str]:
-    """``icon_url`` replaces the source's own ``<icon>`` (a film's TMDB poster)."""
+    """``icon_url`` replaces the source's own ``<icon>`` (a film's TMDB
+    poster); ``year`` stands in for a ``<date>`` the source left out."""
     # Element order follows the XMLTV DTD.
     yield (
         f'  <programme start="{_xmltv_time(start)}" stop="{_xmltv_time(stop)}" '
@@ -249,8 +251,8 @@ def _programme_xml(
         yield "    <credits>\n"
         yield f"      <director>{escape(p.director)}</director>\n"
         yield "    </credits>\n"
-    if p.year:
-        yield f"    <date>{escape(p.year)}</date>\n"
+    if date := p.year or year:
+        yield f"    <date>{escape(date)}</date>\n"
     for cat in p.categories:
         yield f"    <category>{escape(cat)}</category>\n"
     if p.episode_num:
@@ -318,13 +320,14 @@ async def _render_xmltv(
     )
     # Films carry their TMDB poster as <icon> when the cache has one: the
     # source's own icon is often a frame grab. One lookup for the window.
-    # A yearless film keeps the source's icon when it has one (see below).
     films = await session.execute(
-        select(Programme.title, Programme.year)
+        select(Programme.title, Programme.year, Programme.description, Programme.director)
         .where(*in_window, Programme.is_movie.is_(True))
         .distinct()
     )
-    posters = await film_posters(session, [(t, y) for t, y in films])
+    art = await film_art(
+        session, (cache_key(t, y, film_hint(True, d, dr)) for t, y, d, dr in films)
+    )
     result = await session.stream_scalars(
         select(Programme).where(*in_window).order_by(Programme.channel_id, Programme.start_utc)
     )
@@ -333,16 +336,22 @@ async def _render_xmltv(
         s_utc, e_utc = p.start_utc + shift, p.stop_utc + shift
         if e_utc <= start or s_utc >= end:
             continue
-        poster = None
-        if p.is_movie:
-            key = cache_key(p.title, p.year)
-            # Without a year the TMDB match is a guess (the most popular
-            # film of that title: the 1996 Nutty Professor for the 1963
-            # one), so it never replaces the source's own picture.
-            if key[1] or not p.icon_url:
-                poster = posters.get(key)
+        poster = year = None
+        if p.is_movie and (a := art.get(programme_key(p))) is not None:
+            # An unconfirmed match is TMDB's top hit for the title, a guess
+            # (the 1996 Nutty Professor for Pluto's yearless 1963 one): it
+            # never replaces the source's own picture, nor supplies a year.
+            if a.confirmed or not p.icon_url:
+                poster = a.poster_url
+            if a.confirmed and not p.year:
+                year = a.release_year
         for chunk in _programme_xml(
-            p, p.channel_id, s_utc.astimezone(tz), e_utc.astimezone(tz), icon_url=poster
+            p,
+            p.channel_id,
+            s_utc.astimezone(tz),
+            e_utc.astimezone(tz),
+            icon_url=poster,
+            year=year,
         ):
             yield chunk
 

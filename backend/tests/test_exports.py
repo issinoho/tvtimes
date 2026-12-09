@@ -23,6 +23,7 @@ from app.models.user import User
 from app.models.watchlist import WatchKind, WatchlistItem
 from app.services import exports as svc
 from app.services.tmdb import cache_key as tmdb_cache_key
+from app.services.tmdb import film_hint
 from app.services.watchlist import normalize_title
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -231,7 +232,13 @@ async def test_render_xmltv_gives_films_their_tmdb_poster(db_schema: None) -> No
         assert epg_id is not None
 
         def prog(
-            title: str, hour: int, *, movie: bool, year: str | None = None, icon: str | None = grab
+            title: str,
+            hour: int,
+            *,
+            movie: bool,
+            year: str | None = None,
+            icon: str | None = grab,
+            desc: str | None = None,
         ) -> Programme:
             return Programme(
                 tenant_id=ids["tenant"],
@@ -241,28 +248,35 @@ async def test_render_xmltv_gives_films_their_tmdb_poster(db_schema: None) -> No
                 stop_utc=PROG_START + timedelta(hours=hour + 1),
                 title=title,
                 year=year,
+                description=desc,
                 is_movie=movie,
                 icon_url=icon,
             )
 
+        lewis = "Jerry Lewis directed and starred."
         session.add_all(
             [
                 prog("The Thing", 1, movie=True, year="1982"),  # cached poster
                 prog("Obscure Film", 2, movie=True),  # never matched
                 prog("Missed Film", 3, movie=True),  # matched nothing on TMDB
                 prog("The Thing", 4, movie=False, year="1982"),  # not a film here
-                # No year: the match is a guess, so the source's icon stays...
+                # No year and nothing to back the match up: a guess, so the
+                # source's icon stays...
                 prog("The Nutty Professor", 5, movie=True),
                 # ...unless the source has none.
                 prog("The Nutty Professor", 6, movie=True, icon=None),
+                # No year, but the description confirmed the match: TMDB's
+                # poster and year.
+                prog("The Nutty Professor", 7, movie=True, desc=lewis),
             ]
         )
-        for title, year, negative in (
-            ("The Thing", "1982", False),
-            ("Missed Film", None, True),
-            ("The Nutty Professor", None, False),
+        for title, year, hint, negative, confirmed, release in (
+            ("The Thing", "1982", None, False, True, "1982"),
+            ("Missed Film", None, None, True, False, None),
+            ("The Nutty Professor", None, None, False, False, "1996"),
+            ("The Nutty Professor", None, film_hint(True, lewis, None), False, True, "1963"),
         ):
-            key, year_key = tmdb_cache_key(title, year)
+            key, year_key = tmdb_cache_key(title, year, hint)
             session.add(
                 TmdbEnrichment(
                     media_type=MediaType.movie,
@@ -270,6 +284,8 @@ async def test_render_xmltv_gives_films_their_tmdb_poster(db_schema: None) -> No
                     query_year=year_key,
                     fetched_at=datetime.now(UTC),
                     negative=negative,
+                    confirmed=confirmed,
+                    release_year=release,
                     poster_url=None if negative else poster,
                 )
             )
@@ -281,17 +297,22 @@ async def test_render_xmltv_gives_films_their_tmdb_poster(db_schema: None) -> No
 
     progs = sorted(ET.fromstring(doc).findall("programme"), key=lambda p: p.get("start") or "")
     by_title = [
-        (p.findtext("title"), icon.get("src") if (icon := p.find("icon")) is not None else None)
+        (
+            p.findtext("title"),
+            p.findtext("date"),
+            icon.get("src") if (icon := p.find("icon")) is not None else None,
+        )
         for p in progs
     ]
     assert by_title == [
-        ("The Nine O'Clock News", None),
-        ("The Thing", poster),
-        ("Obscure Film", grab),
-        ("Missed Film", grab),
-        ("The Thing", grab),
-        ("The Nutty Professor", grab),
-        ("The Nutty Professor", poster),
+        ("The Nine O'Clock News", None, None),
+        ("The Thing", "1982", poster),
+        ("Obscure Film", None, grab),
+        ("Missed Film", None, grab),
+        ("The Thing", "1982", grab),
+        ("The Nutty Professor", None, grab),
+        ("The Nutty Professor", None, poster),
+        ("The Nutty Professor", "1963", poster),
     ]
 
 

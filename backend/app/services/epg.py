@@ -28,7 +28,7 @@ from app.models.epg import EpgSource, EpgStatus, Programme
 from app.models.source import Channel, Source
 from app.models.tenant import Tenant
 from app.models.tmdb import MediaType, TmdbEnrichment
-from app.services.tmdb import cache_key
+from app.services.tmdb import programme_key
 
 _log = get_logger("services.epg")
 
@@ -791,13 +791,13 @@ async def highlights(
     for p in films:
         if p.start_utc + _shift(p) > soon_end:
             break
-        k = cache_key(p.title, p.year)
+        k = programme_key(p)
         if k in seen_soon:
             continue
         seen_soon.add(k)
         films_soon.append(hit(p))
 
-    film_keys = {cache_key(p.title, p.year) for p in films}
+    film_keys = {programme_key(p) for p in films}
     rated = {
         (e.query_key, e.query_year): e.rating
         for e in await session.scalars(
@@ -811,7 +811,7 @@ async def highlights(
     scored: list[tuple[float, Programme]] = []
     seen_rated: set[tuple[str, str]] = set()
     for p in films:
-        k = cache_key(p.title, p.year)
+        k = programme_key(p)
         rating = rated.get(k)
         if rating is None or k in seen_rated:
             continue

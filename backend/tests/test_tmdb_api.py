@@ -47,13 +47,18 @@ def _stub_tmdb(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _stub_search(monkeypatch: pytest.MonkeyPatch, result: dict[str, Any] | None) -> None:
-    async def fake_search(*_a: object, **_k: object) -> dict[str, Any] | None:
-        return result
+    """Stub TMDB's search (``client._results``: the query, year and results
+    ``client.match`` picks from) and details calls."""
+
+    async def fake_results(
+        _http: object, _media: str, title: str, year: str | None, _token: str
+    ) -> tuple[str, str | None, list[dict[str, Any]]]:
+        return title, year, [result] if result else []
 
     async def fake_details(*_a: object, **_k: object) -> dict[str, Any]:
         return DETAIL
 
-    monkeypatch.setattr("app.services.tmdb.client.search", fake_search)
+    monkeypatch.setattr("app.services.tmdb.client._results", fake_results)
     monkeypatch.setattr("app.services.tmdb.client.details", fake_details)
 
 
@@ -181,11 +186,13 @@ async def test_negative_match_is_cached_not_reenriched(
 
     calls = {"n": 0}
 
-    async def fake_search(*_a: object, **_k: object) -> None:
+    async def fake_results(
+        _http: object, _media: str, title: str, year: str | None, _token: str
+    ) -> tuple[str, str | None, list[dict[str, Any]]]:
         calls["n"] += 1
-        return None
+        return title, year, []
 
-    monkeypatch.setattr("app.services.tmdb.client.search", fake_search)
+    monkeypatch.setattr("app.services.tmdb.client._results", fake_results)
 
     from app.db import get_sessionmaker
     from app.models.user import User

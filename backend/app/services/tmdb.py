@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -90,17 +91,38 @@ async def _paced() -> None:
         _last_call = loop.time()
 
 
-def cache_key(title: str, year: str | None) -> tuple[str, str]:
+def cache_key(title: str, year: str | None, hint: str | None = None) -> tuple[str, str]:
     """The (query_key, query_year) a programme maps to in ``tmdb_enrichment``.
-    Shared with ``services.epg`` so the guide highlights join on the same key.
+    Shared with ``services.epg`` and ``services.exports`` so they join on the
+    same key; for a programme, use ``programme_key``.
 
     Falls back to a year embedded in the title itself (e.g. "The Longest
     Yard (1974)") when the source's own ``<date>`` is missing — see
     ``app.ingest.tmdb.guess_trailing_year``. ``client.search`` applies the
-    same fallback, so the two stay in step."""
+    same fallback, so the two stay in step.
+
+    With no year at all, a film's ``hint`` (``film_hint``) picks the match
+    (``client.match``), so the hint is part of the key: ``~`` and 7 hex
+    digits of its hash, where the year would go. Two channels showing
+    different films of one title then get a row each."""
     if not year:
         title, year = client.guess_trailing_year(title)
+    if not year and hint:
+        year = "~" + hashlib.sha1(hint.encode()).hexdigest()[:7]
     return normalize_name(title)[:300], (year or "")
+
+
+def film_hint(is_movie: bool, description: str | None, director: str | None) -> str | None:
+    """The text a yearless film's TMDB match is checked against: its
+    description and director. None for series (their descriptions change
+    every episode) and for a film with neither."""
+    if not is_movie:
+        return None
+    return "\n".join(t for t in (description, director) if t) or None
+
+
+def programme_key(p: Programme) -> tuple[str, str]:
+    return cache_key(p.title, p.year, film_hint(p.is_movie, p.description, p.director))
 
 
 async def _lookup(
@@ -124,22 +146,21 @@ async def enrich_one(
     year: str | None,
     token: str,
     http: httpx.AsyncClient,
+    hint: str | None = None,
     force: bool = False,
 ) -> TmdbEnrichment | None:
     """Return a fresh cache row for ``title``, fetching from TMDB on a miss.
-    Returns None only on a hard request failure (never cached)."""
-    key, year_key = cache_key(title, year)
+    Returns None only on a hard request failure (never cached). ``hint``:
+    ``film_hint``, for a yearless film."""
+    key, year_key = cache_key(title, year, hint)
     row = await _lookup(session, media_type, key, year_key)
     if row is not None and not force and _now() - row.fetched_at < CACHE_TTL:
         return row
 
     try:
         await _paced()
-        result = await client.search(http, media_type.value, title, year, token)
-        detail = (
-            await client.details(http, media_type.value, int(result["id"]), token)
-            if result
-            else None
+        found = await client.match(
+            http, media_type.value, title, year, token, hint=hint, pace=_paced
         )
     except TmdbError as exc:
         _log.warning("tmdb.fetch_failed", title=title, error=str(exc))
@@ -150,13 +171,15 @@ async def enrich_one(
         session.add(row)
     row.fetched_at = _now()
 
-    if result is None or detail is None:
+    if found is None:
         row.negative = True
+        row.confirmed = False
         row.tmdb_id = None
         return row
 
-    e = client.build_enrichment(media_type.value, result, detail)
+    e = client.build_enrichment(media_type.value, found.result, found.detail)
     row.negative = False
+    row.confirmed = found.confirmed
     row.tmdb_id = e.tmdb_id
     row.title = e.title
     row.release_year = e.release_year
@@ -193,7 +216,8 @@ async def enrich_epg_window(session: AsyncSession, tenant_id: uuid.UUID, token: 
     async with httpx.AsyncClient() as http:
         for p in rows:
             media = MediaType.movie if p.is_movie else MediaType.tv
-            key, year_key = cache_key(p.title, p.year)
+            hint = film_hint(p.is_movie, p.description, p.director)
+            key, year_key = cache_key(p.title, p.year, hint)
             sig = (media.value, key, year_key)
             if not key or sig in seen:
                 continue
@@ -205,6 +229,7 @@ async def enrich_epg_window(session: AsyncSession, tenant_id: uuid.UUID, token: 
                 year=p.year,
                 token=token,
                 http=http,
+                hint=hint,
             )
             done += 1
             if done >= _MAX_PER_REFRESH:
@@ -225,7 +250,7 @@ async def art_for(session: AsyncSession, programme: Programme) -> str | None:
     attachment. No freshness check (a slightly stale image URL is fine) and it
     never triggers a fetch."""
     media = MediaType.movie if programme.is_movie else MediaType.tv
-    key, year_key = cache_key(programme.title, programme.year)
+    key, year_key = programme_key(programme)
     row = await _lookup(session, media, key, year_key)
     if row is None or row.negative:
         return None
@@ -253,7 +278,7 @@ async def hero_for(
 
     token = await token_for(session, tenant_id)
     media = MediaType.movie if programme.is_movie else MediaType.tv
-    key, year_key = cache_key(programme.title, programme.year)
+    key, year_key = programme_key(programme)
     row = await _lookup(session, media, key, year_key)
     fresh = row is not None and _now() - row.fetched_at < CACHE_TTL
     return Hero(
@@ -288,7 +313,7 @@ async def artwork_for(
     if not programmes:
         return {}
     keyed = {
-        p.id: (MediaType.movie if p.is_movie else MediaType.tv, *cache_key(p.title, p.year))
+        p.id: (MediaType.movie if p.is_movie else MediaType.tv, *programme_key(p))
         for p in programmes
     }
     rows = await session.scalars(
@@ -301,34 +326,41 @@ async def artwork_for(
     return {pid: url for pid, k in keyed.items() if (url := art.get(k)) is not None}
 
 
-async def film_posters(
-    session: AsyncSession, titles: Iterable[tuple[str, str | None]]
-) -> dict[tuple[str, str], str]:
-    """Cached TMDB poster URL per film, keyed by ``cache_key``, for the
-    ``(title, year)`` pairs that have one.
+@dataclass(slots=True, frozen=True)
+class FilmArt:
+    poster_url: str | None
+    release_year: str | None
+    confirmed: bool
+
+
+async def film_art(
+    session: AsyncSession, keys: Iterable[tuple[str, str]]
+) -> dict[tuple[str, str], FilmArt]:
+    """Cached TMDB poster, year and confidence per film, keyed by
+    ``programme_key``, for the keys TMDB matched.
 
     For the XMLTV export: a film's own ``<icon>`` from the source is often a
     frame grab, where players (radiotimes, tvdinner) show it in a portrait
-    poster slot. Posters only, never the backdrop, for that slot. Cache-only
-    and TTL-blind, like ``artwork_for``: one query, and the warm-up
-    (``enrich_epg_window``) is what fills the cache.
+    poster slot; and a source that sends no year leaves the title bare.
+    ``confirmed`` says whether the match can be trusted over the source.
+    Cache-only and TTL-blind, like ``artwork_for``: one query, and the
+    warm-up (``enrich_epg_window``) is what fills the cache.
     """
-    keys = {cache_key(title, year) for title, year in titles}
-    keys.discard(("", ""))
-    if not keys:
+    wanted = set(keys)
+    wanted.discard(("", ""))
+    if not wanted:
         return {}
     rows = await session.scalars(
         select(TmdbEnrichment).where(
             TmdbEnrichment.media_type == MediaType.movie,
-            TmdbEnrichment.query_key.in_({key for key, _y in keys}),
+            TmdbEnrichment.query_key.in_({key for key, _y in wanted}),
             TmdbEnrichment.negative.is_(False),
-            TmdbEnrichment.poster_url.is_not(None),
         )
     )
     return {
-        (r.query_key, r.query_year): r.poster_url
+        (r.query_key, r.query_year): FilmArt(r.poster_url, r.release_year, r.confirmed)
         for r in rows
-        if r.poster_url and (r.query_key, r.query_year) in keys
+        if (r.query_key, r.query_year) in wanted
     }
 
 
@@ -351,4 +383,5 @@ async def enrich_programme(
             year=programme.year,
             token=token,
             http=http,
+            hint=film_hint(programme.is_movie, programme.description, programme.director),
         )
