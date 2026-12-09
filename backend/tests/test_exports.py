@@ -18,11 +18,14 @@ from app.models.epg import EpgSource, Programme
 from app.models.favourite import FavouriteChannel
 from app.models.source import Channel, Source, SourceKind, SourceStatus
 from app.models.tenant import Tenant
+from app.models.tmdb import MediaType, TmdbEnrichment
 from app.models.user import User
 from app.models.watchlist import WatchKind, WatchlistItem
 from app.services import exports as svc
+from app.services.tmdb import cache_key as tmdb_cache_key
 from app.services.watchlist import normalize_title
 from httpx import AsyncClient
+from sqlalchemy import select
 
 from tests.conftest import auth_header, login, register_and_verify
 
@@ -217,6 +220,67 @@ async def test_render_xmltv_applies_timezone_and_shift(db_schema: None) -> None:
     assert start is not None and start.endswith((" -0400", " -0500"))  # ET, never +0000
     assert p.findtext("title") == "The Nine O'Clock News"
     assert p.findtext("category") == "News"
+
+
+async def test_render_xmltv_gives_films_their_tmdb_poster(db_schema: None) -> None:
+    ids = await _seed()
+    grab = "http://provider.example/frame.jpg"
+    poster = "https://image.tmdb.org/t/p/w500/the-thing.jpg"
+    async with get_sessionmaker()() as session:
+        epg_id = await session.scalar(select(EpgSource.id))
+        assert epg_id is not None
+
+        def prog(title: str, hour: int, *, movie: bool, year: str | None = None) -> Programme:
+            return Programme(
+                tenant_id=ids["tenant"],
+                channel_id=ids["ch_m3u"],
+                epg_source_id=epg_id,
+                start_utc=PROG_START + timedelta(hours=hour),
+                stop_utc=PROG_START + timedelta(hours=hour + 1),
+                title=title,
+                year=year,
+                is_movie=movie,
+                icon_url=grab,
+            )
+
+        session.add_all(
+            [
+                prog("The Thing", 1, movie=True, year="1982"),  # cached poster
+                prog("Obscure Film", 2, movie=True),  # never matched
+                prog("Missed Film", 3, movie=True),  # matched nothing on TMDB
+                prog("The Thing", 4, movie=False, year="1982"),  # not a film here
+            ]
+        )
+        for title, year, negative in (("The Thing", "1982", False), ("Missed Film", None, True)):
+            key, year_key = tmdb_cache_key(title, year)
+            session.add(
+                TmdbEnrichment(
+                    media_type=MediaType.movie,
+                    query_key=key,
+                    query_year=year_key,
+                    fetched_at=datetime.now(UTC),
+                    negative=negative,
+                    poster_url=None if negative else poster,
+                )
+            )
+        await session.commit()
+
+        tenant = await session.get(Tenant, ids["tenant"])
+        assert tenant is not None
+        doc = "".join([c async for c in svc.render_xmltv(session, tenant)])
+
+    progs = sorted(ET.fromstring(doc).findall("programme"), key=lambda p: p.get("start") or "")
+    by_title = [
+        (p.findtext("title"), icon.get("src") if (icon := p.find("icon")) is not None else None)
+        for p in progs
+    ]
+    assert by_title == [
+        ("The Nine O'Clock News", None),
+        ("The Thing", poster),
+        ("Obscure Film", grab),
+        ("Missed Film", grab),
+        ("The Thing", grab),
+    ]
 
 
 async def test_resolve_stream_per_kind(db_schema: None) -> None:

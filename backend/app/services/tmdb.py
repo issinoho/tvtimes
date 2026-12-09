@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -299,6 +299,37 @@ async def artwork_for(
     )
     art = {(r.media_type, r.query_key, r.query_year): r.backdrop_url or r.poster_url for r in rows}
     return {pid: url for pid, k in keyed.items() if (url := art.get(k)) is not None}
+
+
+async def film_posters(
+    session: AsyncSession, titles: Iterable[tuple[str, str | None]]
+) -> dict[tuple[str, str], str]:
+    """Cached TMDB poster URL per film, keyed by ``cache_key``, for the
+    ``(title, year)`` pairs that have one.
+
+    For the XMLTV export: a film's own ``<icon>`` from the source is often a
+    frame grab, where players (radiotimes, tvdinner) show it in a portrait
+    poster slot. Posters only, never the backdrop, for that slot. Cache-only
+    and TTL-blind, like ``artwork_for``: one query, and the warm-up
+    (``enrich_epg_window``) is what fills the cache.
+    """
+    keys = {cache_key(title, year) for title, year in titles}
+    keys.discard(("", ""))
+    if not keys:
+        return {}
+    rows = await session.scalars(
+        select(TmdbEnrichment).where(
+            TmdbEnrichment.media_type == MediaType.movie,
+            TmdbEnrichment.query_key.in_({key for key, _y in keys}),
+            TmdbEnrichment.negative.is_(False),
+            TmdbEnrichment.poster_url.is_not(None),
+        )
+    )
+    return {
+        (r.query_key, r.query_year): r.poster_url
+        for r in rows
+        if r.poster_url and (r.query_key, r.query_year) in keys
+    }
 
 
 async def enrich_programme(
