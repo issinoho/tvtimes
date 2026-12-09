@@ -5,8 +5,10 @@ from app.ingest.tmdb import (
     _best_backdrop,
     _best_logo,
     build_enrichment,
+    corroboration,
     guess_title_year,
     guess_trailing_year,
+    match,
     search,
     strip_embedded_year,
     title_search_candidates,
@@ -181,3 +183,125 @@ def test_cache_key_falls_back_to_title_embedded_year() -> None:
         "2005",
     )
     assert cache_key("The Longest Yard", None) == ("the longest yard", "")
+
+
+# --- yearless films: the programme's own description picks the match --------
+
+_API = "https://api.themoviedb.org/3"
+_PLUTO_DESC = (
+    "Jerry Lewis directed, co-wrote and starred in this riotously funny movie that set "
+    "a new standard for screen comedy and inspired the hit remake."
+)
+_NUTTY_1996 = {"id": 9327, "title": "The Nutty Professor", "release_date": "1996-06-28"}
+_NUTTY_1963 = {"id": 18331, "title": "The Nutty Professor", "release_date": "1963-06-04"}
+_NUTTY_2008 = {"id": 15000, "title": "The Nutty Professor", "release_date": "2008-11-25"}
+
+
+def _people(director: str, *cast: str) -> dict[str, object]:
+    return {
+        "credits": {
+            "crew": [{"job": "Director", "name": director}],
+            "cast": [{"name": c} for c in cast],
+        }
+    }
+
+
+def _mock_nutty() -> None:
+    respx.get(f"{_API}/search/movie").mock(
+        return_value=Response(
+            200,
+            json={
+                "results": [
+                    _NUTTY_1996,
+                    {"id": 1, "title": "Nutty Professor II: The Klumps"},
+                    _NUTTY_1963,
+                    _NUTTY_2008,
+                ]
+            },
+        )
+    )
+    for film, people in (
+        (_NUTTY_1996, _people("Tom Shadyac", "Eddie Murphy", "Jada Pinkett Smith")),
+        (_NUTTY_1963, _people("Jerry Lewis", "Jerry Lewis", "Stella Stevens")),
+        (_NUTTY_2008, _people("Paul Taylor", "Drake Bell")),
+    ):
+        respx.get(f"{_API}/movie/{film['id']}").mock(
+            return_value=Response(200, json={**film, **people})
+        )
+
+
+@respx.mock
+async def test_match_lets_a_yearless_description_pick_the_film() -> None:
+    """Pluto's Classic Movies Channel sends the 1963 Nutty Professor with no
+    year; TMDB's top hit is the 1996 remake. The description names Jerry
+    Lewis, the 1963 film's director and star, so that one wins, confirmed."""
+    _mock_nutty()
+    async with AsyncClient() as http:
+        found = await match(http, "movie", "The Nutty Professor", None, "tok", hint=_PLUTO_DESC)
+
+    assert found is not None
+    assert found.result["id"] == 18331 and found.detail["credits"]
+    assert found.confirmed
+
+
+@respx.mock
+async def test_match_without_corroboration_is_tmdbs_top_hit_unconfirmed() -> None:
+    _mock_nutty()
+    async with AsyncClient() as http:
+        vague = await match(
+            http, "movie", "The Nutty Professor", None, "tok", hint="A chemistry teacher."
+        )
+        bare = await match(http, "movie", "The Nutty Professor", None, "tok")
+
+    assert vague is not None and vague.result["id"] == 9327 and not vague.confirmed
+    assert bare is not None and bare.result["id"] == 9327 and not bare.confirmed
+
+
+@respx.mock
+async def test_match_with_a_year_is_confirmed_unless_out_of_tolerance() -> None:
+    _mock_nutty()
+    async with AsyncClient() as http:
+        dated = await match(http, "movie", "The Nutty Professor", "1963", "tok")
+        wrong = await match(http, "movie", "The Nutty Professor", "1980", "tok")
+
+    assert dated is not None and dated.result["id"] == 18331 and dated.confirmed
+    assert wrong is not None and wrong.result["id"] == 9327 and not wrong.confirmed
+
+
+@respx.mock
+async def test_match_tie_falls_back_unconfirmed() -> None:
+    """Two films both named in the description: nothing to choose between
+    them, so TMDB's order stands and the match stays a guess."""
+    _mock_nutty()
+    hint = "Eddie Murphy remakes Jerry Lewis's comedy."
+    async with AsyncClient() as http:
+        found = await match(http, "movie", "The Nutty Professor", None, "tok", hint=hint)
+
+    assert found is not None and found.result["id"] == 9327 and not found.confirmed
+
+
+def test_corroboration_counts_full_names_and_the_year() -> None:
+    detail = {
+        **_NUTTY_1963,
+        **_people("Jerry Lewis", "Jerry Lewis", "Stella Stevens", "Cher"),
+    }
+    assert corroboration("movie", _NUTTY_1963, detail, "Starring JERRY LEWIS.") == 1
+    assert corroboration("movie", _NUTTY_1963, detail, "Lewis, 1963, with Stella Stevens") == 2
+    # one-word names and partial words don't count
+    assert corroboration("movie", _NUTTY_1963, detail, "Cher sings; Jerry Lewisham") == 0
+    assert corroboration("movie", _NUTTY_1963, detail, "") == 0
+
+
+def test_cache_key_keys_a_yearless_film_by_its_hint() -> None:
+    from app.services.tmdb import cache_key, film_hint
+
+    hint = film_hint(True, _PLUTO_DESC, None)
+    key, year = cache_key("The Nutty Professor", None, hint)
+    assert key == "the nutty professor" and year.startswith("~") and len(year) == 8
+    assert cache_key("The Nutty Professor", None, "another film") != (key, year)
+    # a year, given or in the title, still wins over the hint
+    assert cache_key("The Nutty Professor", "1963", hint) == ("the nutty professor", "1963")
+    assert cache_key("The Nutty Professor (1963)", None, hint)[1] == "1963"
+    # series never get a hint: their descriptions change every episode
+    assert film_hint(False, "An episode.", None) is None
+    assert film_hint(True, None, None) is None

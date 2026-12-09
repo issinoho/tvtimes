@@ -10,7 +10,7 @@ import enum
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, Enum, Float, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Enum, Float, Index, Integer, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base, TZDateTime
@@ -33,9 +33,13 @@ class TmdbEnrichment(PkUuidMixin, Base):
         Enum(MediaType, native_enum=False, length=8), nullable=False
     )
     query_key: Mapped[str] = mapped_column(String(300), nullable=False)  # normalised title
-    query_year: Mapped[str] = mapped_column(String(8), nullable=False, default="")  # "" = none
+    # "" = none; "~" + 7 hex = a yearless film, by its hint (services.tmdb.cache_key)
+    query_year: Mapped[str] = mapped_column(String(8), nullable=False, default="")
 
     negative: Mapped[bool] = mapped_column(nullable=False, default=False)
+    # The match is backed by the programme (its year, or its description
+    # naming the film's people or year), not just TMDB's top hit for the title.
+    confirmed: Mapped[bool] = mapped_column(nullable=False, default=False, server_default=false())
     fetched_at: Mapped[datetime] = mapped_column(TZDateTime, nullable=False)
 
     tmdb_id: Mapped[int | None] = mapped_column(Integer)

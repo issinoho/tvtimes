@@ -143,10 +143,17 @@ CI pins **newer** ruff/mypy than an old local pin may resolve — if `ruff forma
   Unapproved/uncollected rows expire (10 min) and are swept; `MAX_PENDING` caps
   the unauthenticated table growth. `/api/healthz`'s `app`/`pairing` fields are
   how a LAN scan recognises tvtimes — keep them.
-- **`tmdb.cache_key`** (was `_cache_key`, now public) is the one mapping from a
-  programme to its `tmdb_enrichment` row: `(normalize_name(title)[:300], year
-  or "")`. `services/epg` highlights and `services/tmdb` must both use it or the
-  rating join silently misses.
+- **`tmdb.programme_key(p)`** is the one mapping from a programme to its
+  `tmdb_enrichment` row: `(normalize_name(title)[:300], year)`, where year is
+  the source's, else one in the title, else for a film a `~` + 7-hex hash of
+  its `film_hint` (description + director), else `""`. `services/epg`,
+  `services/exports` and `services/tmdb` must all key through it (or
+  `cache_key(title, year, hint)`) or their joins silently miss. A yearless
+  film's match is picked by `ingest.tmdb.match` from the same-titled results
+  by how many of its director, cast and year the hint names; `confirmed` on
+  the row says the match is backed by the programme (a year, or such a
+  mention) rather than being TMDB's top hit. The XMLTV export only lets a
+  confirmed match override the source's `<icon>` or fill a missing `<date>`.
 - **`SourceKind` enum** is `native_enum=False` (VARCHAR) — adding a value needs
   no migration.
 - **PWA icons are two manifest entries, not one.** `favicon.svg` is

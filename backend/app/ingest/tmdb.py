@@ -18,6 +18,8 @@ call gets genres, cast, crew and images together.
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,6 +36,10 @@ _TRAILING_YEAR_RE = re.compile(r"\s*[(\[]((?:19|20)\d{2})[)\]]\s*$")
 _SEGMENT_SPLIT_RE = re.compile(r"\s[-|·–—]\s")  # noqa: RUF001 - en/em dash separators are intentional
 _STRIP = " -()[]"
 _MAX_CAST = 8
+# Same-titled films a yearless search weighs against the programme's own
+# description (one details call each, so kept small).
+_MAX_CANDIDATES = 4
+_WORD_RE = re.compile(r"[^\w]+")
 
 
 class TmdbError(Exception):
@@ -112,24 +118,8 @@ async def _get(client: httpx.AsyncClient, path: str, token: str, **params: str) 
 _YEAR_TOLERANCE = 2
 
 
-async def search(
-    client: httpx.AsyncClient, media_type: str, title: str, year: str | None, token: str
-) -> dict[str, Any] | None:
-    """Best result dict, or None for a genuine no-match. Raises TmdbError on a
-    request failure."""
-    if not year:
-        title, year = guess_trailing_year(title)
-    payload = await _get(
-        client, f"/search/{media_type}", token, query=strip_embedded_year(title, year)
-    )
-    results: list[dict[str, Any]] = payload.get("results") or []
-    if not results:
-        return None
-
-    want = int(year) if year and year.isdigit() else None
-    if want is None:
-        return results[0]
-
+def _by_year(media_type: str, results: list[dict[str, Any]], want: int) -> dict[str, Any] | None:
+    """The result closest to ``want``, if one is within ``_YEAR_TOLERANCE``."""
     date_field = "release_date" if media_type == "movie" else "first_air_date"
     dated = [
         (abs(int(str(r.get(date_field, ""))[:4]) - want), r)
@@ -140,7 +130,121 @@ async def search(
         diff, closest = min(dated, key=lambda t: t[0])  # ties keep TMDB's order
         if diff <= _YEAR_TOLERANCE:
             return closest
-    return results[0]
+    return None
+
+
+async def _results(
+    client: httpx.AsyncClient, media_type: str, title: str, year: str | None, token: str
+) -> tuple[str, str | None, list[dict[str, Any]]]:
+    if not year:
+        title, year = guess_trailing_year(title)
+    query = strip_embedded_year(title, year)
+    payload = await _get(client, f"/search/{media_type}", token, query=query)
+    return query, year, payload.get("results") or []
+
+
+async def search(
+    client: httpx.AsyncClient, media_type: str, title: str, year: str | None, token: str
+) -> dict[str, Any] | None:
+    """Best result dict, or None for a genuine no-match. Raises TmdbError on a
+    request failure."""
+    _query, year, results = await _results(client, media_type, title, year, token)
+    if not results:
+        return None
+    want = int(year) if year and year.isdigit() else None
+    return (_by_year(media_type, results, want) if want is not None else None) or results[0]
+
+
+def _fold(text: str) -> str:
+    """Lower case, accents and punctuation gone, words single-spaced, padded
+    with a space each side so ``in`` matches whole words only."""
+    plain = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return f" {_WORD_RE.sub(' ', plain.casefold()).strip()} "
+
+
+def _result_title(result: dict[str, Any]) -> str:
+    return str(result.get("title") or result.get("name") or "")
+
+
+def corroboration(
+    media_type: str, result: dict[str, Any], detail: dict[str, Any], hint: str
+) -> int:
+    """How many of a match's own facts the programme's text (its description
+    and director) mentions: each director and top-billed cast member named in
+    full, and the release year. 0 = nothing backs the match up."""
+    text = _fold(hint)
+    credits = detail.get("credits") or {}
+    names = {
+        c["name"]
+        for c in credits.get("crew") or []
+        if c.get("job") in ("Director", "Series Director") and c.get("name")
+    }
+    names |= {c["name"] for c in (credits.get("cast") or [])[:_MAX_CAST] if c.get("name")}
+    # Full names only: "Cher" or "Bob" alone would match too much prose.
+    score = sum(1 for n in names if " " in (f := _fold(n).strip()) and f" {f} " in text)
+    date_field = "release_date" if media_type == "movie" else "first_air_date"
+    year = str(detail.get(date_field) or result.get(date_field) or "")[:4]
+    if year.isdigit() and f" {year} " in text:
+        score += 1
+    return score
+
+
+@dataclass(slots=True)
+class Match:
+    result: dict[str, Any]
+    detail: dict[str, Any]
+    #: Backed by the programme itself: its year, or its description naming
+    #: the film's people or year. False = TMDB's top hit for the title, a
+    #: guess (the 1996 Nutty Professor for the 1963 one).
+    confirmed: bool
+
+
+async def match(
+    client: httpx.AsyncClient,
+    media_type: str,
+    title: str,
+    year: str | None,
+    token: str,
+    *,
+    hint: str | None = None,
+    pace: Callable[[], Awaitable[None]] | None = None,
+) -> Match | None:
+    """``search`` plus the details call, and for a programme with no year a
+    look at every same-titled result: the one whose director, cast or year
+    the ``hint`` (the programme's description and director) names wins.
+    None for a genuine no-match; raises TmdbError on a request failure.
+    ``pace`` is awaited before each request after the search."""
+
+    async def detail_of(result: dict[str, Any]) -> dict[str, Any]:
+        if pace is not None:
+            await pace()
+        return await details(client, media_type, int(result["id"]), token)
+
+    query, year, results = await _results(client, media_type, title, year, token)
+    if not results:
+        return None
+    want = int(year) if year and year.isdigit() else None
+    if want is not None:
+        if (by_year := _by_year(media_type, results, want)) is not None:
+            return Match(by_year, await detail_of(by_year), confirmed=True)
+        return Match(results[0], await detail_of(results[0]), confirmed=False)
+
+    if not hint:
+        return Match(results[0], await detail_of(results[0]), confirmed=False)
+    wanted = _fold(query)
+    same = [r for r in results if _fold(_result_title(r)) == wanted][:_MAX_CANDIDATES]
+    if results[0] not in same:
+        same = [results[0], *same][:_MAX_CANDIDATES]
+    scored = []
+    for r in same:
+        d = await detail_of(r)
+        scored.append((corroboration(media_type, r, d, hint), r, d))
+    best = max(s for s, _r, _d in scored)
+    winners = [(r, d) for s, r, d in scored if s == best]
+    if best > 0 and len(winners) == 1:
+        return Match(*winners[0], confirmed=True)
+    _s, r, d = scored[0]  # results[0]: TMDB's own ranking
+    return Match(r, d, confirmed=False)
 
 
 async def details(
