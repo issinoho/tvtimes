@@ -190,3 +190,26 @@ def test_source_config_summary_hides_credentials() -> None:
         "stalker", {"portal_url": "http://h.example.com/c/portal.php", "mac": "00:1A:79:AA:BB:CC"}
     )
     assert "AA:BB:CC" not in st
+
+
+def test_source_config_summary_keeps_the_port() -> None:
+    # Two feeds on one LAN box differ only by port; dropping it named the wrong one.
+    m3u = source_config_summary(
+        "m3u", {"url": "http://user:pw@192.168.0.218:8001/playlist.m3u?token=abc"}
+    )
+    assert m3u == "http://192.168.0.218:8001/playlist.m3u"
+    st = source_config_summary(
+        "stalker", {"portal_url": "http://h.example.com:8080/c/", "mac": "00:1A:79:AA:BB:CC"}
+    )
+    assert st.startswith("h.example.com:8080/c/ · ")
+    xt = source_config_summary(
+        "xtream", {"server_url": "http://h.example.com:8080", "username": "bob"}
+    )
+    assert xt == "bo***@h.example.com:8080"
+    assert source_config_summary("m3u", {"url": "http://[fd00::5]:8030/list.m3u"}) == (
+        "http://[fd00::5]:8030/list.m3u"
+    )
+    # A malformed port must not take the source list down with it.
+    assert source_config_summary("m3u", {"url": "http://h.example.com:99999/x.m3u"}) == (
+        "http://h.example.com/x.m3u"
+    )
