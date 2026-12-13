@@ -748,13 +748,17 @@
     </div>
 
     <div class="limits">
-      <h3>This is not remote streaming</h3>
+      <h3>Know the limits</h3>
       <ul>
         <li>
-          <strong>An HDHomeRun's streams are LAN addresses.</strong> tvtimes hands a player the
-          channel and redirects to the tuner — which resolves on your network and not outside it.
-          Planning travels; the video does not. If you want to watch away from home, that is a VPN
-          or a relay, and neither is part of this.
+          <strong>Away from home, the video comes up your own connection.</strong> An HDHomeRun's
+          streams are LAN addresses. At home tvtimes redirects a player straight to the tuner;
+          outside, with <em>Relay streams through tvtimes</em> ticked on the source (the default
+          for HDHomeRun), tvtimes carries the stream itself, so a phone on mobile data can watch.
+          Each remote viewer takes the channel's own bitrate from your upload, around 3 Mbit/s for
+          SD and more for HD, and tvtimes relays at most four streams per account. A tuner reached
+          through the connector can't be relayed. Setting it up behind a reverse proxy:
+          <a href="https://github.com/issinoho/tvtimes/blob/main/docs/homelab.md#nginx-proxy-manager-and-watching-away-from-home">watching away from home</a>.
         </li>
         <li>
           <strong>tvdinner has no background service.</strong> It has to be running when a
